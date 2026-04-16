@@ -18,7 +18,7 @@ def download_remover():
     print("Download minimax remover completed")
 
 download_sam2()
-download_remover()
+# download_remover()
 
 import torch
 import argparse
@@ -38,7 +38,7 @@ from pipeline_minimax_remover import Minimax_Remover_Pipeline
 
 from diffusers.utils import export_to_video
 from decord import VideoReader, cpu
-from moviepy.editor import ImageSequenceClip
+from moviepy.editor import ImageSequenceClip, VideoFileClip
 
 from sam2 import load_model
 
@@ -74,6 +74,24 @@ def get_pipe_image_and_video_predictor():
 
     return pipe, image_predictor, video_predictor
 
+def get_actual_frame_count(video_path):
+    """Get actual frame count from container duration × fps.
+    More reliable than metadata frame count for videos with corrupted/recovered frames."""
+    try:
+        clip = VideoFileClip(video_path)
+        n = round(clip.fps * clip.duration)
+        clip.close()
+        if n > 0:
+            return n
+    except Exception:
+        pass
+    # Fallback to decord metadata
+    vr = VideoReader(video_path, ctx=cpu(0))
+    n = len(vr)
+    del vr
+    return n
+
+
 def get_video_info(video_path, video_state):
     video_state["input_points"] = []
     video_state["scaled_points"] = []
@@ -82,6 +100,7 @@ def get_video_info(video_path, video_state):
     vr = VideoReader(video_path, ctx=cpu(0))
     first_frame = vr[0].asnumpy()
     del vr
+    total_frames = get_actual_frame_count(video_path)
 
     if first_frame.shape[0] > first_frame.shape[1]:
         W_ = W
@@ -94,10 +113,12 @@ def get_video_info(video_path, video_state):
     video_state["origin_images"] = np.expand_dims(first_frame, axis=0)
     video_state["inference_state"] = None
     video_state["video_path"] = video_path
+    video_state["total_frames"] = total_frames
     video_state["masks"] = None
     video_state["painted_images"] = None
     image = Image.fromarray(first_frame)
-    return image
+    n_frames_val = min(201, total_frames)
+    return image, gr.update(maximum=total_frames, value=n_frames_val)
 
 def segment_frame(evt: gr.SelectData, label, video_state):
     if video_state["origin_images"] is None:
@@ -182,11 +203,30 @@ def preprocess_for_removal(images, masks):
 def inference_and_return_video(dilation_iterations, num_inference_steps, video_state=None):
     if video_state["origin_images"] is None or video_state["masks"] is None:
         return None
+
+    try:
+        vr_tmp = VideoReader(video_state["video_path"], ctx=cpu(0))
+        original_fps = vr_tmp.get_avg_fps()
+        del vr_tmp
+    except Exception:
+        original_fps = 15
+
     images = video_state["origin_images"]
     masks = video_state["masks"]
 
     images = np.array(images)
     masks = np.array(masks)
+    n_input = images.shape[0]
+
+    # VAE temporal compression factor: decoded frames = ((N-1)//factor)*factor + 1
+    # Pad input to next valid (factor*k + 1) count so output == input frame count
+    factor = pipe.vae_scale_factor_temporal
+    target_n = ((n_input - 1 + factor - 1) // factor) * factor + 1
+    if target_n > n_input:
+        pad = target_n - n_input
+        images = np.concatenate([images, np.repeat(images[-1:], pad, axis=0)])
+        masks = np.concatenate([masks, np.repeat(masks[-1:], pad, axis=0)])
+
     img_tensor, mask_tensor = preprocess_for_removal(images, masks)
     mask_tensor = mask_tensor[:,:,:,:1]
 
@@ -210,11 +250,22 @@ def inference_and_return_video(dilation_iterations, num_inference_steps, video_s
         ).frames[0]
 
         out = np.uint8(out * 255)
-        output_frames = [img for img in out]
+        output_frames = [img for img in out][:n_input]  # trim back to original frame count
 
     video_file = f"/tmp/{time.time()}-{random.random()}-removed_output.mp4"
-    clip = ImageSequenceClip(output_frames, fps=15)
-    clip.write_videofile(video_file, codec='libx264', audio=False, verbose=False, logger=None)
+    clip = ImageSequenceClip(output_frames, fps=original_fps)
+    original_clip = None
+    try:
+        original_clip = VideoFileClip(video_state["video_path"])
+        if original_clip.audio is not None:
+            audio_duration = len(output_frames) / original_fps
+            audio = original_clip.audio.subclip(0, min(audio_duration, original_clip.duration))
+            clip = clip.set_audio(audio)
+    except Exception:
+        pass
+    clip.write_videofile(video_file, codec='libx264', audio_codec='aac', verbose=False, logger=None)
+    if original_clip is not None:
+        original_clip.close()
     return video_file
 
 
@@ -231,7 +282,9 @@ def track_video(n_frames, video_state):
 
     vr = VideoReader(video_state["video_path"], ctx=cpu(0))
     height, width = vr[0].shape[0:2]
-    images = [vr[i].asnumpy() for i in range(min(len(vr), n_frames))]
+    original_fps = vr.get_avg_fps()
+    total_frames = video_state.get("total_frames", len(vr))
+    images = [vr[i].asnumpy() for i in range(min(total_frames, n_frames))]
     del vr
 
     if images[0].shape[0] > images[0].shape[1]:
@@ -278,8 +331,19 @@ def track_video(n_frames, video_state):
         output_frames.append(painted)
     video_state["masks"] = mask_frames
     video_file = f"/tmp/{time.time()}-{random.random()}-tracked_output.mp4"
-    clip = ImageSequenceClip(output_frames, fps=15)
-    clip.write_videofile(video_file, codec='libx264', audio=False, verbose=False, logger=None)
+    clip = ImageSequenceClip(output_frames, fps=original_fps)
+    original_clip = None
+    try:
+        original_clip = VideoFileClip(video_state["video_path"])
+        if original_clip.audio is not None:
+            audio_duration = len(output_frames) / original_fps
+            audio = original_clip.audio.subclip(0, min(audio_duration, original_clip.duration))
+            clip = clip.set_audio(audio)
+    except Exception:
+        pass
+    clip.write_videofile(video_file, codec='libx264', audio_codec='aac', verbose=False, logger=None)
+    if original_clip is not None:
+        original_clip.close()
     return video_file
 
 text = """
@@ -383,7 +447,7 @@ with gr.Blocks() as demo:
             clear_btn = gr.Button("Clear All Clicks")
 
         with gr.Row(elem_id="my-btn"):
-            n_frames_slider = gr.Slider(minimum=1, maximum=201, value=81, step=1, label="Tracking Frames N")
+            n_frames_slider = gr.Slider(minimum=1, maximum=201, value=201, step=1, label="Tracking Frames N")
             track_btn = gr.Button("Tracking")
         video_output = gr.Video(label="Tracking Result", elem_id="my-video")
 
@@ -399,7 +463,7 @@ with gr.Blocks() as demo:
             outputs=remove_video
         )
         get_info_btn.click(get_video_info, inputs=[video_input, video_state], \
-                       outputs=image_output)
+                       outputs=[image_output, n_frames_slider])
         image_output.select(fn=segment_frame, inputs=[point_prompt, video_state], outputs=image_output)
         clear_btn.click(clear_clicks, inputs=video_state, outputs=image_output)
         track_btn.click(track_video, inputs=[n_frames_slider, video_state], outputs=video_output)
