@@ -79,7 +79,7 @@ def get_actual_frame_count(video_path):
     More reliable than metadata frame count for videos with corrupted/recovered frames."""
     try:
         clip = VideoFileClip(video_path)
-        n = round(clip.fps * clip.duration)
+        n = int(clip.fps * clip.duration)
         clip.close()
         if n > 0:
             return n
@@ -117,8 +117,7 @@ def get_video_info(video_path, video_state):
     video_state["masks"] = None
     video_state["painted_images"] = None
     image = Image.fromarray(first_frame)
-    n_frames_val = min(201, total_frames)
-    return image, gr.update(maximum=total_frames, value=n_frames_val)
+    return image, gr.update(maximum=total_frames, value=total_frames)
 
 def segment_frame(evt: gr.SelectData, label, video_state):
     if video_state["origin_images"] is None:
@@ -283,7 +282,7 @@ def track_video(n_frames, video_state):
     vr = VideoReader(video_state["video_path"], ctx=cpu(0))
     height, width = vr[0].shape[0:2]
     original_fps = vr.get_avg_fps()
-    total_frames = video_state.get("total_frames", len(vr))
+    total_frames = min(video_state.get("total_frames", len(vr)), len(vr))
     images = [vr[i].asnumpy() for i in range(min(total_frames, n_frames))]
     del vr
 
@@ -447,7 +446,7 @@ with gr.Blocks() as demo:
             clear_btn = gr.Button("Clear All Clicks")
 
         with gr.Row(elem_id="my-btn"):
-            n_frames_slider = gr.Slider(minimum=1, maximum=201, value=201, step=1, label="Tracking Frames N")
+            n_frames_slider = gr.Slider(minimum=1, maximum=10000, value=10000, step=1, label="Tracking Frames N")
             track_btn = gr.Button("Tracking")
         video_output = gr.Video(label="Tracking Result", elem_id="my-video")
 
